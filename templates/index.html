@@ -158,7 +158,8 @@
       {% for r in task.reports %}
       <tr>
         <td>{{ r.writer_id }}</td><td>{{ r.pid }}</td>
-        <td><span class="badge state-{{ r.state }}">{{ r.state }}</span></td>
+        <td><span class="badge state-{{ r.state }}">{{ r.state }}</span>
+          {% if r.restart_recovered %}<span class="badge warn">重启后定论</span>{% endif %}</td>
         <td>{{ r.phase or '-' }}</td><td>{{ r.message }}</td>
       </tr>
       {% else %}

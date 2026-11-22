@@ -27,7 +27,7 @@
 ├── docker-compose.yml
 ├── requirements.txt
 └── tests/
-    ├── selftest.py          # 端到端自测（7 个场景）
+    ├── selftest.py          # 端到端自测（12 个场景）
     └── test_procinspect.py  # /proc 扫描单元测试（3 个）
 ```
 
@@ -67,6 +67,21 @@ docker compose up --build
 3. **释放确认**：页面/API 重新扫描 `/proc`，确认该 inode 已无任何持有者才报「已释放」，
    否则逐个列出剩余进程。
 
+### 写进程重启时的任务状态
+
+writer 把每个请求的阶段写进 `writer-<writer_id>.json`（journal），进程重启后据此收尾：
+
+| 重启前的实际状态 | 重启后该 writer 的报告 |
+| --- | --- |
+| 已切换（`switched`，旧 fd 还没关） | `done` / `switched_before_restart`：旧 fd 随进程退出关闭，旧 inode 不再被本进程持有 |
+| 还没打开新日志（`holding`、`restarting`，甚至尚未接单） | `skipped` / `restart_before_switch`：明确下结论，不会一直停在 `in_progress` |
+| 已是终态（`done` / `failed` / `skipped` / `noop`） | 原结论保持不变，重复投递、重启重放都不会覆盖 |
+| 收到 SIGTERM 时还在延迟窗口内（不重启） | 退出前当场下结论：已切换报 `done`，未切换报 `skipped` |
+
+重启后恢复出来的报告会带 `restart_recovered: true`，页面⑤用「重启后定论」标记。
+journal 先于 `status/` 落盘：即使进程恰好在两次写入之间退出，重启后也会按 journal
+把 `status/` 补齐，结论不会倒退。
+
 ### 复现「重开期间再次轮转」的交错
 
 在分区③对旧 inode 发起重开，把「打开前延迟」填 10 秒；提交后到分区①再点一次轮转。
@@ -93,7 +108,7 @@ writer 只使用标准库；Web 需要 Flask：
 
 ```bash
 python3 -m unittest tests.test_procinspect -v          # 单元测试（3 个）
-python3 -m unittest tests.selftest -v                  # 端到端（5 个场景）
+python3 -m unittest tests.selftest -v                  # 端到端（12 个场景）
 # 若 Flask 装在自定义目录：PYTHONPATH=<site-dir> python3 -m unittest tests.selftest -v
 ```
 
@@ -105,7 +120,13 @@ python3 -m unittest tests.selftest -v                  # 端到端（5 个场景
 - D：释放确认在仍有持有者时列出剩余进程；
 - E：全程 writer 不崩溃、日志持续追加；
 - F：对同一 inode 并发/重复发起重开，后到的请求 skipped，进程不崩溃、最终一致释放；
-- G：无人轮转时对当前 inode 重开，报 noop 且 fd 不变。
+- G：无人轮转时对当前 inode 重开，报 noop 且 fd 不变；
+- H：已 switched、旧 fd 尚未关闭时 kill -9 重启 → 两个 writer 都报 done（不是 skipped），
+  旧 inode 释放、新日志继续写入；
+- I：打开新日志前（holding 阶段）kill -9 重启 → 明确报 skipped / restart_before_switch；
+- J：重复投递同一请求、终态后重启重放 → 已确定的结论不被覆盖，也不残留 in_progress；
+- K：switched 阶段收到 SIGTERM（优雅重启）→ 与 H 一致报 done；
+- L：打开新日志前收到 SIGTERM 且不再重启 → 退出前当场报 skipped(shutdown_before_switch)。
 
 ## 控制目录协议
 
@@ -113,12 +134,15 @@ python3 -m unittest tests.selftest -v                  # 端到端（5 个场景
 /var/run/log-recycler/
 ├── requests/<req_id>.json            # web 原子下发，随后向 writer 发 SIGHUP
 ├── status/<req_id>__<writer_id>.json # writer 原子 rename 回报；1s 轮询为兜底
+├── writer-<writer_id>.json           # 每个 writer 的任务 journal（重启后据此收尾）
 └── writer-<writer_id>.pid
 ```
 
 ## 已知边界
 
 - 页面按 inode 标识一份被删除的日志（删除后原路径已不可用），同 inode 多进程聚合展示。
-- 重开请求面向当前所有持有目标 inode 的 writer；writer 重启后不再处理重启前的请求
-  （控制目录里会留下无报告的任务记录，可在分区⑤手动清除）。
+- 重开请求面向当前所有持有目标 inode 的 writer。writer 重启后会按下文「写进程重启时的
+  任务状态」给每个未完成任务明确结论：重启前已切换的报 done，没切换的报 skipped。
+- 进程在 `switched` 后、把 journal 写盘前被强杀（极窄窗口）时，重启后可能把该任务判为
+  未切换（skipped）；此时旧 inode 实际已随进程退出释放，页面③可再用释放确认核实。
 - 演示用途，未加登录认证；所有文件操作被限制在配置的日志目录内。

@@ -18,6 +18,9 @@ from typing import Any
 REQUESTS = "requests"
 STATUS = "status"
 
+#: 任务已经得出结论、不允许再被后续重复处理覆盖的状态
+TERMINAL_STATES = frozenset({"done", "failed", "skipped", "noop"})
+
 
 def ensure_dirs(control_dir: str) -> tuple[str, str]:
     requests_dir = os.path.join(control_dir, REQUESTS)
@@ -77,20 +80,49 @@ def issue_reopen_request(
 
 def read_task(control_dir: str, req_id: str) -> dict[str, Any] | None:
     requests_dir, status_dir = ensure_dirs(control_dir)
+    # requests/ 里可能有 writer 自己写的遗留说明（见 writer.py），只认 README 里的任务格式
     req_path = os.path.join(requests_dir, f"{req_id}.json")
     if not os.path.exists(req_path):
         return None
     with open(req_path, "r", encoding="utf-8") as fh:
-        request = json.load(fh)
+        request = _safe_json(fh)
+    if not isinstance(request, dict) or not isinstance(request.get("inode"), int):
+        return None
 
-    reports: list[dict[str, Any]] = []
+    reports: dict[str, dict[str, Any]] = {}
     for path in sorted(glob.glob(os.path.join(status_dir, f"{req_id}__*.json"))):
         try:
             with open(path, "r", encoding="utf-8") as fh:
-                reports.append(json.load(fh))
-        except (OSError, json.JSONDecodeError):
+                report = _safe_json(fh)
+        except OSError:
             continue
-    return {"request": request, "reports": reports}
+        if not isinstance(report, dict) or not isinstance(report.get("writer_id"), str):
+            continue
+        reports[report["writer_id"]] = report
+    return {"request": request, "reports": [reports[k] for k in sorted(reports)]}
+
+
+def _safe_json(fh: Any) -> Any:
+    try:
+        return json.load(fh)
+    except json.JSONDecodeError:
+        return None
+
+
+def read_writer_report(control_dir: str, req_id: str, writer_id: str) -> dict[str, Any] | None:
+    """读取某个 writer 对某请求的最新报告；文件读到一半/损坏时返回 None。"""
+    status_dir = os.path.join(control_dir, STATUS)
+    path = os.path.join(status_dir, f"{req_id}__{writer_id}.json")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            report = _safe_json(fh)
+    except OSError:
+        return None
+    return report if isinstance(report, dict) else None
+
+
+def is_terminal_report(report: dict[str, Any] | None) -> bool:
+    return bool(report) and report.get("state") in TERMINAL_STATES
 
 
 def list_tasks(control_dir: str) -> list[dict[str, Any]]:

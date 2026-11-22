@@ -5,7 +5,12 @@
           带延迟一路重开 -> 确认释放；
   场景 B：重开期间（延迟窗口内）再次轮转，重开后必须接上"当时的当前日志"；
   场景 C：故障注入，打开失败时继续写原文件；
-  场景 D：release-check 在仍有持有者时如实列出剩余进程。
+  场景 D：release-check 在仍有持有者时如实列出剩余进程；
+  场景 H：已切换、未关旧 fd 时重启 -> 各 writer 按重启前的实际切换情况报 done，
+          不得报 skipped；
+  场景 I：打开新日志前重启 -> 明确报 skipped（不能停在 in_progress）；
+  场景 J：重复处理（重启重放 / 再次发起）不得覆盖已确定的结果；
+  场景 K：switched 阶段收到 SIGTERM（优雅重启）与 kill -9 的命令一致。
 
 直接运行：
   PYTHONPATH=/workspace python3 -m tests.selftest
@@ -53,16 +58,9 @@ class RecyclerE2E(unittest.TestCase):
         env["LOG_PATH"] = self.log_path
         env["CONTROL_DIR"] = self.control_dir
         env["WRITER_INTERVAL"] = "0.05"
-        self.procs = []
-        for wid in ("writer-a", "writer-b"):
-            env_w = env.copy()
-            env_w["WRITER_ID"] = wid
-            p = subprocess.Popen(
-                [sys.executable, "-I", str(ROOT / "app" / "writer.py")],
-                env=env_w, cwd=str(ROOT),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            )
-            self.procs.append((wid, p))
+        self.env = env
+        self.procs: list[tuple[str, subprocess.Popen]] = []
+        self._start_writers()
 
         wait_until(lambda: len(control.list_writer_pids(self.control_dir)) == 2,
                    label="两个 writer 上线")
@@ -73,6 +71,29 @@ class RecyclerE2E(unittest.TestCase):
         self.app = create_app(self.log_dir, self.control_dir, "app.log")
         self.client = self.app.test_client()
 
+    def _start_writers(self) -> None:
+        for wid in ("writer-a", "writer-b"):
+            env_w = self.env.copy()
+            env_w["WRITER_ID"] = wid
+            p = subprocess.Popen(
+                [sys.executable, "-I", str(ROOT / "app" / "writer.py")],
+                env=env_w, cwd=str(ROOT),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            self.procs.append((wid, p))
+
+    def _restart_writers(self) -> None:
+        """模拟整套写进程重启（fd 随进程退出关闭，journal/控制目录保留）。"""
+        for _, p in self.procs:
+            p.kill()
+            p.wait(timeout=5)
+            if p.stdout:
+                p.stdout.close()
+        self.procs = []
+        self._start_writers()
+        wait_until(lambda: len(control.list_writer_pids(self.control_dir)) == 2,
+                   label="两个 writer 重启上线")
+
     def tearDown(self) -> None:
         for _, p in self.procs:
             try:
@@ -80,6 +101,9 @@ class RecyclerE2E(unittest.TestCase):
                 p.wait(timeout=5)
             except Exception:
                 p.kill()
+            finally:
+                if p.stdout:
+                    p.stdout.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # ------------------------------------------------------------ 辅助
@@ -358,6 +382,209 @@ class RecyclerE2E(unittest.TestCase):
         s2 = os.path.getsize(self.log_path)
         self.assertGreater(s2, s1)
         print("    ✔ 两个 writer 全程存活，当前日志持续追加")
+
+    # ------------------------------------------------------------ 重启时序辅助
+    def _prepare_deleted_held(self) -> tuple[int, str]:
+        old_inode = os.stat(self.log_path).st_ino
+        rotated = self.client.post("/rotate", headers={"Accept": "application/json"}) \
+            .get_json()["rotated_to"]
+        self.client.post("/delete", data={"name": rotated},
+                         headers={"Accept": "application/json"})
+        wait_until(lambda: self.find_deleted(old_inode) is not None, label="旧 inode 进入已删除列表")
+        return old_inode, rotated
+
+    def _reports_by_writer(self, req_id: str) -> dict[str, dict]:
+        task = control.read_task(self.control_dir, req_id)
+        return {r["writer_id"]: r for r in task["reports"]} if task else {}
+
+    def _wait_phase(self, req_id: str, phase: str, timeout: float = 10.0) -> dict:
+        def ready() -> bool:
+            reports = self._reports_by_writer(req_id)
+            return len(reports) == 2 and all(r.get("phase") == phase for r in reports.values())
+        wait_until(ready, timeout=timeout, interval=0.05, label=f"两个 writer 进入 {phase} 阶段")
+        return self._reports_by_writer(req_id)
+
+    # ------------------------------------------------------------ 场景 H
+    def test_h_restart_after_switch_reports_done_not_skipped(self) -> None:
+        print("\n[H] 已切换、尚未关闭旧 fd 时 writer 重启：应按重启前实际切换情况报 done")
+
+        old_inode, _ = self._prepare_deleted_held()
+        req_id = self.client.post("/reopen", data={
+            "inode": str(old_inode),
+            "delay_before_open": "0",
+            # 给足时间：在两个 writer 都 switched、旧 fd 还开着时重启
+            "delay_after_open": "30",
+        }, headers={"Accept": "application/json"}).get_json()["req_id"]
+
+        before = self._wait_phase(req_id, "switched")
+        self.assertEqual({r["state"] for r in before.values()}, {"in_progress"})
+        # 重启前旧 inode 确实仍被两个进程持有（新 fd 已接上，旧 fd 未关）
+        self.assertEqual(len(procinspect.find_holders_for_inode(self.log_dir, old_inode)), 2)
+
+        self._restart_writers()
+
+        def settled() -> bool:
+            reports = self._reports_by_writer(req_id)
+            return len(reports) == 2 and all(
+                r["state"] in control.TERMINAL_STATES for r in reports.values())
+        wait_until(settled, timeout=10, label="重启后任务全部进入终态")
+        reports = self._reports_by_writer(req_id)
+
+        for wid, r in reports.items():
+            self.assertEqual(r["state"], "done",
+                             f"{wid} 重启前已切换，必须报 done 而不是 skipped：{r}")
+            self.assertEqual(r["phase"], "switched_before_restart")
+            self.assertTrue(r.get("restart_recovered"))
+            self.assertIsNone(self.procs_of(wid).poll(), "writer 应保持存活")
+        # 新日志继续写入、旧 inode 已无任何持有者
+        rc = self.client.get(f"/api/release-check?inode={old_inode}").get_json()
+        self.assertTrue(rc["released"], f"重启后旧 fd 已随进程退出关闭：{rc}")
+        self.assertIsNone(self.find_deleted(old_inode))
+        new_inode = os.stat(self.log_path).st_ino
+        wait_until(lambda: set(self.writer_inodes().values()) == {new_inode},
+                   label="重启后的 writer 继续写新当前日志")
+        print("    ✔ 两个 writer 均报 done(switched_before_restart)，旧 inode 已释放，新日志继续写入")
+
+    def procs_of(self, writer_id: str) -> subprocess.Popen:
+        return dict(self.procs)[writer_id]
+
+    # ------------------------------------------------------------ 场景 I
+    def test_i_restart_before_open_reports_explicit_skipped(self) -> None:
+        print("\n[I] 打开新日志前 writer 重启：应明确报 skipped，不得停在 in_progress")
+
+        old_inode, _ = self._prepare_deleted_held()
+        # 打开前延迟很长：重启发生在 holding 阶段（还没打开新日志）
+        req_id = self.client.post("/reopen", data={
+            "inode": str(old_inode),
+            "delay_before_open": "30",
+            "delay_after_open": "0",
+        }, headers={"Accept": "application/json"}).get_json()["req_id"]
+
+        before = self._wait_phase(req_id, "holding")
+        self.assertEqual({r["state"] for r in before.values()}, {"in_progress"})
+
+        self._restart_writers()
+
+        def settled() -> bool:
+            reports = self._reports_by_writer(req_id)
+            return len(reports) == 2 and all(
+                r["state"] in control.TERMINAL_STATES for r in reports.values())
+        wait_until(settled, timeout=10, label="重启后任务全部进入终态")
+        reports = self._reports_by_writer(req_id)
+        for wid, r in reports.items():
+            self.assertEqual(r["state"], "skipped",
+                             f"{wid} 重启前未切换，应明确报 skipped：{r}")
+            self.assertEqual(r["phase"], "restart_before_switch")
+            self.assertTrue(r.get("restart_recovered"))
+        # 旧 inode 已随进程退出释放；重启后的进程写的是当时的新当前日志
+        rc = self.client.get(f"/api/release-check?inode={old_inode}").get_json()
+        self.assertTrue(rc["released"], f"进程退出后旧 fd 已关闭：{rc}")
+        new_inode = os.stat(self.log_path).st_ino
+        wait_until(lambda: set(self.writer_inodes().values()) == {new_inode},
+                   label="重启后的 writer 写入当前日志")
+        print("    ✔ 两个 writer 均明确报 skipped(restart_before_switch)，未残留 in_progress")
+
+    # ------------------------------------------------------------ 场景 K
+    def test_k_sigterm_during_switch_does_not_leave_in_progress(self) -> None:
+        print("\n[K] switched 阶段收到 SIGTERM（优雅重启）：重启后同样按实际切换情况给结论")
+
+        old_inode, _ = self._prepare_deleted_held()
+        req_id = self.client.post("/reopen", data={
+            "inode": str(old_inode), "delay_before_open": "0", "delay_after_open": "30",
+        }, headers={"Accept": "application/json"}).get_json()["req_id"]
+        self._wait_phase(req_id, "switched")
+
+        for _, p in self.procs:
+            p.send_signal(signal.SIGTERM)
+            p.wait(timeout=5)
+            if p.stdout:
+                p.stdout.close()
+        self.procs = []
+        self._start_writers()
+        wait_until(lambda: len(control.list_writer_pids(self.control_dir)) == 2,
+                   label="writer 重启上线")
+
+        def settled() -> bool:
+            reports = self._reports_by_writer(req_id)
+            return len(reports) == 2 and all(
+                r["state"] in control.TERMINAL_STATES for r in reports.values())
+        wait_until(settled, timeout=10, label="重启后任务全部进入终态")
+        for wid, r in self._reports_by_writer(req_id).items():
+            self.assertEqual(r["state"], "done", f"{wid}: {r}")
+        self.assertTrue(self.client.get(f"/api/release-check?inode={old_inode}")
+                        .get_json()["released"])
+        print("    ✔ SIGTERM 重启后两个 writer 仍报 done，旧 inode 已释放")
+
+    # ------------------------------------------------------------ 场景 L
+    def test_l_sigterm_before_open_concludes_task_without_restart(self) -> None:
+        print("\n[L] 打开新日志前收到 SIGTERM（不再重启）：必须当场给结论，不能停在 in_progress")
+
+        old_inode, _ = self._prepare_deleted_held()
+        req_id = self.client.post("/reopen", data={
+            "inode": str(old_inode), "delay_before_open": "30", "delay_after_open": "0",
+        }, headers={"Accept": "application/json"}).get_json()["req_id"]
+        self._wait_phase(req_id, "holding")
+
+        for _, p in self.procs:
+            p.send_signal(signal.SIGTERM)
+            p.wait(timeout=5)
+            if p.stdout:
+                p.stdout.close()
+        self.procs = []
+
+        reports = self._reports_by_writer(req_id)
+        for wid, r in reports.items():
+            self.assertEqual(r["state"], "skipped", f"{wid}: {r}")
+            self.assertEqual(r["phase"], "shutdown_before_switch")
+        print("    ✔ 退出前两个 writer 均报 skipped(shutdown_before_switch)，未残留 in_progress")
+
+    # ------------------------------------------------------------ 场景 J
+    def test_j_repeated_processing_never_overwrites_terminal_result(self) -> None:
+        print("\n[J] 重复处理（重复投递 / 重启重放）不得覆盖已确定的结果")
+
+        old_inode, _ = self._prepare_deleted_held()
+        req_id = self.client.post("/reopen", data={
+            "inode": str(old_inode), "delay_before_open": "0", "delay_after_open": "0",
+        }, headers={"Accept": "application/json"}).get_json()["req_id"]
+        task = self.wait_task_terminal(req_id)
+        self.assertEqual({r["state"] for r in task["reports"]}, {"done"})
+        first = self._reports_by_writer(req_id)
+
+        # 1) 同一 req_id 的请求文件被重复投递（SIGHUP/轮询重放）：不得重新处理
+        requests_dir, _ = control.ensure_dirs(self.control_dir)
+        payload = {
+            "req_id": req_id, "inode": old_inode,
+            "delay_before_open": 0, "delay_after_open": 0,
+            "simulate_fail": False, "issued_at": time.time(),
+        }
+        with open(os.path.join(requests_dir, f"{req_id}.json"), "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        for pid in control.list_writer_pids(self.control_dir).values():
+            os.kill(pid, signal.SIGHUP)
+        time.sleep(1.5)
+        again = self._reports_by_writer(req_id)
+        self.assertEqual(again, first, "重复投递不得改动已确定的报告")
+
+        # 2) 终态之后重启：journal 保留 done，重启后也不得改成 skipped/in_progress
+        self._restart_writers()
+        time.sleep(2.0)
+        after = self._reports_by_writer(req_id)
+        self.assertEqual({wid: (r["state"], r.get("phase"), r["message"]) for wid, r in after.items()},
+                         {wid: (r["state"], r.get("phase"), r["message"]) for wid, r in first.items()},
+                         "重启重放不得覆盖已确定的 done 结论")
+        self.assertFalse(any(r.get("restart_recovered") for r in after.values()))
+
+        # 3) 对同一（已释放的）inode 再发起新请求：web 直接拒绝，旧任务保持 done
+        req2 = self.client.post("/reopen", data={
+            "inode": str(old_inode), "delay_before_open": "0", "delay_after_open": "0",
+        }, headers={"Accept": "application/json"})
+        self.assertEqual(req2.status_code, 400, "旧 inode 已无持有者，web 应拒绝")
+        self.assertEqual({r["state"] for r in self._reports_by_writer(req_id).values()}, {"done"})
+
+        # 4) 全量任务里不应残留任何 in_progress
+        states = {r["state"] for t in self.state()["tasks"] for r in t["reports"]}
+        self.assertNotIn("in_progress", states)
+        print("    ✔ 重复投递与重启重放均未覆盖 done，旧任务保持一致")
 
 
 if __name__ == "__main__":
